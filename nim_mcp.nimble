@@ -7,4 +7,4 @@ srcDir        = "src"
 
 # Dependencies
 requires "nim >= 2.2.0"
-requires "https://github.com/gokr/mummyx >= 0.4.6"
+requires "https://github.com/Beetroit/mummyx#c2f9ddbed5d3112b4bc426bccd50be9d1744e3c4"

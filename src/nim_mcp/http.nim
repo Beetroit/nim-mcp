@@ -270,7 +270,7 @@ proc handleMcpRequest*(transport: HttpTransport, request: Request) {.gcsafe.} =
       var sseHeaders = emptyHttpHeaders()
       if sessionId.len > 0:
         sseHeaders["Mcp-Session-Id"] = sessionId
-      let sse = request.respondSSE(sseHeaders)
+      let sse = request.respondSSE(sseHeaders, setCorsHeaders = false)
       let progressToken =
         if hasProgressToken(msg):
           some(msg.params.get()["_meta"]["progressToken"])

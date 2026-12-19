@@ -156,6 +156,7 @@ suite "http":
 
       check "HTTP/1.1 200" in rawSse
       check "text/event-stream" in rawSse
+      check "Access-Control-Allow-Origin" notin rawSse
       check "notifications/progress" in rawSse
       check "checking" in rawSse
       check "scheduling" in rawSse
