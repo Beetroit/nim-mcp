@@ -1,4 +1,5 @@
 import std/[httpclient, json, net, options, os, sets, strutils, unittest]
+import zippy
 import nim_mcp
 
 const TestPort = 18923
@@ -102,10 +103,60 @@ suite "http":
       check sid.len > 0
       check transport.activeSessionCount() == 1
 
-      # GET info -> 200
+      # GET info -> 200 + security headers
       let rGet = client.request(url, HttpGet, "")
       check rGet.code == Http200
       check parseJson(rGet.body)["transport"].getStr() == "streamable-http"
+      check rGet.headers.getOrDefault("X-Content-Type-Options") == "nosniff"
+      check rGet.headers.getOrDefault("Referrer-Policy") == "no-referrer"
+
+      # Gzip compression for large JSON payloads (register a verbose tool briefly)
+      let bigDesc = repeat("Detailed description for gzip compression test. ", 40)
+      transport.server.registerTool("big_doc", bigDesc, %*{"type": "object"},
+        proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} = okText("ok"))
+      client.headers = newHttpHeaders({
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+        "Authorization": "Bearer " & TestToken,
+        "Mcp-Session-Id": sid
+      })
+      let rGz = client.request(url, HttpPost, """{"jsonrpc":"2.0","id":77,"method":"tools/list"}""")
+      check rGz.code == Http200
+      check rGz.headers.getOrDefault("Content-Encoding") == "gzip"
+      let decodedGz = uncompress(rGz.body, dfGzip)
+      check "big_doc" in decodedGz
+      check rGz.body.len < decodedGz.len
+      discard transport.server.unregisterTool("big_doc")
+
+      # Exact Origin reflection when Origin is allowed
+      client.headers = newHttpHeaders({
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " & TestToken,
+        "Origin": "http://localhost:3000",
+        "Mcp-Session-Id": sid
+      })
+      let rOrigOk = client.request(url, HttpPost, """{"jsonrpc":"2.0","id":78,"method":"ping"}""")
+      check rOrigOk.code == Http200
+      check rOrigOk.headers.getOrDefault("Access-Control-Allow-Origin") == "http://localhost:3000"
+
+      # Strict session check: unknown Mcp-Session-Id -> 404
+      client.headers = newHttpHeaders({
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " & TestToken,
+        "Mcp-Session-Id": "nonexistent-session-id"
+      })
+      let rBadSid = client.request(url, HttpPost, """{"jsonrpc":"2.0","id":79,"method":"ping"}""")
+      check rBadSid.code == Http404
+
+      # Cross-token DELETE -> 403
+      client.headers = newHttpHeaders({
+        "Content-Type": "application/json",
+        "Authorization": "Bearer read-only-token",
+        "Mcp-Session-Id": sid
+      })
+      let rDelDenied = client.request(url, HttpDelete, "")
+      check rDelDenied.code == Http403
 
       # Empty POST -> 400
       let rEmpty = client.request(url, HttpPost, "")

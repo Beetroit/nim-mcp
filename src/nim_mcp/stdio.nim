@@ -13,6 +13,7 @@ type
     writeLock: Lock
     writer: LineWriter
     grantedScopes: HashSet[string]
+    maxLineBytes*: int
 
 proc makeFileWriter(output: File): LineWriter =
   return proc(line: string) {.gcsafe.} =
@@ -21,24 +22,28 @@ proc makeFileWriter(output: File): LineWriter =
 
 proc newStdioTransport*(
   output: File = stdout,
-  grantedScopes: openArray[string] = ["*"]
+  grantedScopes: openArray[string] = ["*"],
+  maxLineBytes: int = 16 * 1024 * 1024
 ): StdioTransport =
   ## Create a stdio transport writing strictly single-line JSON-RPC frames to `output`.
   result = StdioTransport(
     writer: makeFileWriter(output),
-    grantedScopes: toHashSet(grantedScopes)
+    grantedScopes: toHashSet(grantedScopes),
+    maxLineBytes: maxLineBytes
   )
   initLock(result.writeLock)
 
 proc newCustomStdioTransport*(
   writer: LineWriter,
-  grantedScopes: openArray[string] = ["*"]
+  grantedScopes: openArray[string] = ["*"],
+  maxLineBytes: int = 16 * 1024 * 1024
 ): StdioTransport =
   ## Create a stdio transport backed by a custom line writer (useful for tests/pipes).
   doAssert writer != nil, "LineWriter must not be nil."
   result = StdioTransport(
     writer: writer,
-    grantedScopes: toHashSet(grantedScopes)
+    grantedScopes: toHashSet(grantedScopes),
+    maxLineBytes: maxLineBytes
   )
   initLock(result.writeLock)
 
@@ -50,6 +55,9 @@ proc sendLine*(transport: StdioTransport, line: string) {.gcsafe.} =
 
 proc processLine*(transport: StdioTransport, server: McpServer, rawLine: string) {.gcsafe.} =
   ## Parse and dispatch one JSON-RPC line, emitting progress/log/response frames to the writer.
+  if transport.maxLineBytes > 0 and rawLine.len > transport.maxLineBytes:
+    transport.sendLine($makeError(JsonRpcId(kind: jridNone), JsonRpcInvalidRequest, "Request exceeds maxLineBytes limit."))
+    return
   let line = rawLine.strip(chars = {'\r', '\n', ' ', '\t'})
   if line.len == 0:
     return
@@ -82,6 +90,7 @@ proc processLine*(transport: StdioTransport, server: McpServer, rawLine: string)
     msg,
     grantedScopes = transport.grantedScopes,
     sessionId = "stdio",
+    clientLabel = "stdio",
     onProgress = onProgress,
     onLog = onLog
   )

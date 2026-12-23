@@ -1,8 +1,10 @@
 ## Core MCP server dispatcher with thread-safe tool registry,
 ## capability negotiation, scope enforcement, progress callbacks, and cancellation.
 
-import std/[json, locks, options, sets, tables]
+import std/[algorithm, json, locks, options, sets, strutils, tables]
 import ./[jsonrpc, types]
+
+const MaxCancelledIds = 4096
 
 type
   RegisteredTool = object
@@ -14,21 +16,32 @@ type
     lock: Lock
     tools: Table[string, RegisteredTool]
     toolOrder: seq[string]
+    toolsListCache: Table[string, JsonNode]
+    filterToolsByScopes*: bool
+    toolsListChanged*: bool
+    toolFilter: ToolFilterFn
     cancelledIds: HashSet[string]
+    cancelledOrder: seq[string]
     initialized: bool
     onNotification*: McpNotificationHandler
 
 proc newMcpServer*(
   name: string,
   version: string = "0.1.0",
-  instructions: string = ""
+  instructions: string = "",
+  filterToolsByScopes: bool = true,
+  toolsListChanged: bool = false
 ): McpServer =
   ## Create a new MCP server instance.
   result = McpServer(
     info: McpServerInfo(name: name, version: version, instructions: instructions),
     tools: initTable[string, RegisteredTool](),
     toolOrder: @[],
+    toolsListCache: initTable[string, JsonNode](),
+    filterToolsByScopes: filterToolsByScopes,
+    toolsListChanged: toolsListChanged,
     cancelledIds: initHashSet[string](),
+    cancelledOrder: @[],
     initialized: false
   )
   initLock(result.lock)
@@ -40,26 +53,62 @@ proc registerTool*(
   inputSchema: JsonNode,
   handler: McpToolHandler,
   annotations: Option[McpToolAnnotations] = none(McpToolAnnotations),
-  requiredScopes: openArray[string] = []
+  requiredScopes: openArray[string] = [],
+  category: string = "",
+  tags: openArray[string] = []
 ) =
-  ## Register (or replace) an MCP tool with optional annotations and required scopes.
+  ## Register (or replace) an MCP tool with optional annotations, category/tags, and required scopes.
   doAssert name.len > 0, "Tool name must not be empty."
   doAssert handler != nil, "Tool handler must not be nil."
   var scopeSet = initHashSet[string]()
   for s in requiredScopes:
     if s.len > 0:
       scopeSet.incl(s)
+  var tagSeq: seq[string] = @[]
+  for t in tags:
+    if t.len > 0:
+      tagSeq.add(t)
   let def = McpToolDef(
     name: name,
     description: description,
     inputSchema: (if inputSchema != nil: inputSchema else: %*{"type": "object"}),
     annotations: annotations,
-    requiredScopes: scopeSet
+    requiredScopes: scopeSet,
+    category: category,
+    tags: tagSeq
   )
   withLock server.lock:
     if name notin server.tools:
       server.toolOrder.add(name)
     server.tools[name] = RegisteredTool(def: def, handler: handler)
+    server.toolsListCache.clear()
+
+proc unregisterTool*(server: McpServer, name: string): bool {.gcsafe.} =
+  {.gcsafe.}:
+    withLock server.lock:
+      if name notin server.tools:
+        return false
+      server.tools.del(name)
+      var idx = -1
+      for i, n in server.toolOrder:
+        if n == name:
+          idx = i
+          break
+      if idx >= 0:
+        server.toolOrder.delete(idx)
+      server.toolsListCache.clear()
+      return true
+
+proc setToolFilter*(server: McpServer, filter: ToolFilterFn) {.gcsafe.} =
+  {.gcsafe.}:
+    withLock server.lock:
+      server.toolFilter = filter
+      server.toolsListCache.clear()
+
+proc invalidateToolsCache*(server: McpServer) {.gcsafe.} =
+  {.gcsafe.}:
+    withLock server.lock:
+      server.toolsListCache.clear()
 
 proc hasTool*(server: McpServer, name: string): bool {.gcsafe.} =
   {.gcsafe.}:
@@ -84,7 +133,13 @@ proc markCancelled*(server: McpServer, requestId: JsonRpcId) {.gcsafe.} =
     return
   {.gcsafe.}:
     withLock server.lock:
-      server.cancelledIds.incl(key)
+      if key notin server.cancelledIds:
+        while server.cancelledOrder.len >= MaxCancelledIds:
+          let oldest = server.cancelledOrder[0]
+          server.cancelledOrder.delete(0)
+          server.cancelledIds.excl(oldest)
+        server.cancelledIds.incl(key)
+        server.cancelledOrder.add(key)
 
 proc isRequestCancelled*(server: McpServer, requestId: JsonRpcId): bool {.gcsafe.} =
   let key = idToKey(requestId)
@@ -100,7 +155,12 @@ proc clearCancelled*(server: McpServer, requestId: JsonRpcId) {.gcsafe.} =
     return
   {.gcsafe.}:
     withLock server.lock:
-      server.cancelledIds.excl(key)
+      if key in server.cancelledIds:
+        server.cancelledIds.excl(key)
+        for i, k in server.cancelledOrder:
+          if k == key:
+            server.cancelledOrder.delete(i)
+            break
 
 proc handleNotification*(server: McpServer, msg: JsonRpcMessage) {.gcsafe.} =
   ## Handle incoming JSON-RPC notifications (no response is emitted).
@@ -144,7 +204,7 @@ proc handleInitialize(server: McpServer, msg: JsonRpcMessage): JsonRpcResponse =
   var payload = %*{
     "protocolVersion": negotiateProtocolVersion(requestedVersion),
     "capabilities": {
-      "tools": {"listChanged": false},
+      "tools": {"listChanged": server.toolsListChanged},
       "logging": {}
     },
     "serverInfo": {
@@ -156,17 +216,49 @@ proc handleInitialize(server: McpServer, msg: JsonRpcMessage): JsonRpcResponse =
     payload["instructions"] = %server.info.instructions
   makeResponse(msg.id, payload)
 
-proc handleToolsList(server: McpServer, msg: JsonRpcMessage): JsonRpcResponse =
-  var arr = newJArray()
-  for def in server.listTools():
-    arr.add(def.toJson())
-  makeResponse(msg.id, %*{"tools": arr})
+proc scopeCacheKey(scopes: HashSet[string]): string {.gcsafe.} =
+  if "*" in scopes:
+    return "*"
+  var list: seq[string] = @[]
+  for s in scopes:
+    list.add(s)
+  list.sort()
+  list.join(",")
+
+proc scopesAllowTool(granted, required: HashSet[string]): bool {.inline, gcsafe.} =
+  if required.len == 0 or "*" in granted:
+    return true
+  for s in required:
+    if s notin granted:
+      return false
+  true
+
+proc handleToolsList(server: McpServer, msg: JsonRpcMessage, grantedScopes: HashSet[string]): JsonRpcResponse {.gcsafe.} =
+  let cacheKey = if server.filterToolsByScopes: scopeCacheKey(grantedScopes) else: "*"
+  var cachedPayload: JsonNode = nil
+  {.gcsafe.}:
+    withLock server.lock:
+      if cacheKey in server.toolsListCache:
+        cachedPayload = server.toolsListCache[cacheKey]
+      else:
+        var arr = newJArray()
+        for name in server.toolOrder:
+          let def = server.tools[name].def
+          if server.filterToolsByScopes and not scopesAllowTool(grantedScopes, def.requiredScopes):
+            continue
+          if server.toolFilter != nil and not server.toolFilter(def, grantedScopes):
+            continue
+          arr.add(def.toJson())
+        cachedPayload = %*{"tools": arr}
+        server.toolsListCache[cacheKey] = cachedPayload
+  makeResponse(msg.id, cachedPayload)
 
 proc handleToolsCall(
   server: McpServer,
   msg: JsonRpcMessage,
   grantedScopes: HashSet[string],
   sessionId: string,
+  clientLabel: string,
   onProgress: ProgressCallback,
   onLog: LogCallback
 ): JsonRpcResponse {.gcsafe.} =
@@ -199,6 +291,7 @@ proc handleToolsCall(
   let ctx = McpRequestContext(
     requestId: msg.id,
     sessionId: sessionId,
+    clientLabel: (if clientLabel.len > 0: clientLabel else: "local"),
     progressToken: extractProgressToken(msg.params),
     grantedScopes: grantedScopes,
     onProgress: onProgress,
@@ -225,6 +318,7 @@ proc handleRequest*(
   msg: JsonRpcMessage,
   grantedScopes: HashSet[string] = toHashSet(["*"]),
   sessionId: string = "",
+  clientLabel: string = "local",
   onProgress: ProgressCallback = nil,
   onLog: LogCallback = nil
 ): Option[JsonRpcResponse] {.gcsafe.} =
@@ -239,9 +333,9 @@ proc handleRequest*(
   of "ping":
     return some(makeResponse(msg.id, newJObject()))
   of "tools/list":
-    return some(server.handleToolsList(msg))
+    return some(server.handleToolsList(msg, grantedScopes))
   of "tools/call":
-    return some(server.handleToolsCall(msg, grantedScopes, sessionId, onProgress, onLog))
+    return some(server.handleToolsCall(msg, grantedScopes, sessionId, clientLabel, onProgress, onLog))
   of "logging/setLevel":
     return some(makeResponse(msg.id, newJObject()))
   else:

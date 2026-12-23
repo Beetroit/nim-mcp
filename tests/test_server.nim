@@ -147,6 +147,37 @@ suite "server":
     check resp.result["isError"].getBool() == true
     check resp.result["content"][0]["text"].getStr() == "something failed"
 
+  test "tools/list filters by granted scopes and caches per scope key":
+    let srv = buildSampleServer()
+    let readResp = srv.handleRequest(
+      parseMessage("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}"""),
+      grantedScopes = toHashSet(["read"])
+    ).get()
+    let readTools = readResp.result["tools"]
+    # echo, snap (read), boom (no requiredScopes) — sleep_pc (system) excluded!
+    check readTools.len == 3
+    for t in readTools:
+      check t["name"].getStr() != "sleep_pc"
+
+  test "tools/call propagates clientLabel and unregisterTool invalidates cache":
+    let srv = newMcpServer("label-test", "0.1.0")
+    srv.registerTool(
+      "whoami",
+      "Return clientLabel",
+      %*{"type": "object"},
+      proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+        okText(ctx.clientLabel)
+    )
+    let r = srv.handleRequest(
+      parseMessage("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}"""),
+      clientLabel = "macbook-air"
+    ).get()
+    check r.result["content"][0]["text"].getStr() == "macbook-air"
+    check srv.unregisterTool("whoami")
+    check not srv.hasTool("whoami")
+    let rList = srv.handleRequest(parseMessage("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")).get()
+    check rList.result["tools"].len == 0
+
   test "unknown method and unknown tool return proper errors":
     let srv = buildSampleServer()
     let mErr = srv.handleRequest(parseMessage("""{"jsonrpc":"2.0","id":1,"method":"nope/method"}""")).get()

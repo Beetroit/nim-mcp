@@ -36,6 +36,22 @@ suite "security":
     check isOriginAllowed("https://my-pc.tailnet.ts.net", hosts)
     check not isOriginAllowed("https://evil.example.com", hosts)
     check not isOriginAllowed("ftp://localhost:21", hosts)
+    check not isOriginAllowed("null", hosts)
+    check not isOriginAllowed("http://user@localhost:8765", hosts)
+
+  test "auth rate limiter blocks repeated failures and resets on clear":
+    let rl = newAuthRateLimiter(maxFailures = 3, windowSeconds = 30.0)
+    defer: rl.close()
+    check rl.checkAllowed("10.0.0.1").allowed
+    rl.recordFailure("10.0.0.1")
+    rl.recordFailure("10.0.0.1")
+    check rl.checkAllowed("10.0.0.1").allowed
+    rl.recordFailure("10.0.0.1")
+    let blocked = rl.checkAllowed("10.0.0.1")
+    check not blocked.allowed
+    check blocked.retryAfterSec >= 1
+    rl.clearIp("10.0.0.1")
+    check rl.checkAllowed("10.0.0.1").allowed
 
   test "ip allowlist":
     check isIpAllowed("192.168.1.5", @[])

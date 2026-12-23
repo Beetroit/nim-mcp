@@ -2,7 +2,7 @@
 ## constant-time token comparison, CSPRNG tokens, wildcard Host/Origin checks,
 ## and scoped Bearer authentication. Zero regex / PCRE dependencies.
 
-import std/[options, sets, strutils, sysrand, uri]
+import std/[locks, options, sets, strutils, sysrand, tables, times, uri]
 
 const
   DefaultAllowedHosts* = @[
@@ -32,6 +32,19 @@ type
     allowedIps*: seq[string]       ## Empty = allow any IP that passes Host/Origin/Auth
     tokens*: seq[ScopedToken]      ## Empty + requireAuth=false = unauthenticated loopback
     requireAuth*: bool
+
+  AuthFailureHook* = proc(remoteIp, reason: string) {.gcsafe, closure.}
+
+  RateBucket = object
+    windowStart: float
+    count: int
+
+  AuthRateLimiter* = ref object
+    lock: Lock
+    maxFailures*: int
+    windowSeconds*: float
+    maxTrackedIps*: int
+    buckets: Table[string, RateBucket]
 
 proc constantTimeEquals*(a, b: string): bool {.gcsafe.} =
   ## Compare two strings without leaking prefix match length via timing.
@@ -99,12 +112,17 @@ proc isHostAllowed*(hostHeader: string, allowedHosts: openArray[string]): bool {
 
 proc isOriginAllowed*(originHeader: string, allowedHosts: openArray[string]): bool {.gcsafe.} =
   ## Validate the HTTP Origin header by extracting scheme + netloc and checking allowedHosts.
+  ## Rejects userinfo ('@'), "null" origin, non-http(s) schemes, and empty hostnames.
   let o = originHeader.strip()
   if o.len == 0:
     return true
+  if o.toLowerAscii() == "null":
+    return false
   let parsed = parseUri(o)
   let scheme = parsed.scheme.toLowerAscii()
   if scheme != "http" and scheme != "https":
+    return false
+  if parsed.username.len > 0 or parsed.password.len > 0 or '@' in o:
     return false
   if parsed.hostname.len == 0:
     return false
@@ -202,3 +220,74 @@ proc authenticate*(cfg: SecurityConfig, authHeader: string): AuthResult {.gcsafe
     label: matchedLabel,
     scopes: matchedScopes
   )
+
+# ---------------------------------------------------------------------------
+# Sliding-Window Auth Failure Rate Limiter
+# ---------------------------------------------------------------------------
+
+proc newAuthRateLimiter*(
+  maxFailures: int = 20,
+  windowSeconds: float = 60.0,
+  maxTrackedIps: int = 2048
+): AuthRateLimiter =
+  result = AuthRateLimiter(
+    maxFailures: max(1, maxFailures),
+    windowSeconds: max(1.0, windowSeconds),
+    maxTrackedIps: max(64, maxTrackedIps),
+    buckets: initTable[string, RateBucket]()
+  )
+  initLock(result.lock)
+
+proc pruneExpiredLocked(rl: AuthRateLimiter, nowSec: float) {.gcsafe.} =
+  var expired: seq[string] = @[]
+  for ip, b in rl.buckets:
+    if (nowSec - b.windowStart) >= rl.windowSeconds:
+      expired.add(ip)
+  for ip in expired:
+    rl.buckets.del(ip)
+
+proc checkAllowed*(rl: AuthRateLimiter, remoteIp: string): tuple[allowed: bool, retryAfterSec: int] {.gcsafe.} =
+  if rl == nil or remoteIp.len == 0:
+    return (true, 0)
+  let nowSec = epochTime()
+  {.gcsafe.}:
+    withLock rl.lock:
+      if remoteIp in rl.buckets:
+        let b = rl.buckets[remoteIp]
+        let elapsed = nowSec - b.windowStart
+        if elapsed >= rl.windowSeconds:
+          rl.buckets.del(remoteIp)
+          return (true, 0)
+        if b.count >= rl.maxFailures:
+          return (false, max(1, int(rl.windowSeconds - elapsed) + 1))
+  (true, 0)
+
+proc recordFailure*(rl: AuthRateLimiter, remoteIp: string) {.gcsafe.} =
+  if rl == nil or remoteIp.len == 0:
+    return
+  let nowSec = epochTime()
+  {.gcsafe.}:
+    withLock rl.lock:
+      if rl.buckets.len >= rl.maxTrackedIps:
+        rl.pruneExpiredLocked(nowSec)
+      if remoteIp in rl.buckets:
+        var b = rl.buckets[remoteIp]
+        if (nowSec - b.windowStart) >= rl.windowSeconds:
+          rl.buckets[remoteIp] = RateBucket(windowStart: nowSec, count: 1)
+        else:
+          inc b.count
+          rl.buckets[remoteIp] = b
+      elif rl.buckets.len < rl.maxTrackedIps:
+        rl.buckets[remoteIp] = RateBucket(windowStart: nowSec, count: 1)
+
+proc clearIp*(rl: AuthRateLimiter, remoteIp: string) {.gcsafe.} =
+  if rl == nil or remoteIp.len == 0:
+    return
+  {.gcsafe.}:
+    withLock rl.lock:
+      rl.buckets.del(remoteIp)
+
+proc close*(rl: AuthRateLimiter) {.gcsafe.} =
+  if rl == nil:
+    return
+  deinitLock(rl.lock)

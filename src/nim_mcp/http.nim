@@ -7,8 +7,13 @@
 ## - Zero stdout debug logging (diagnostics go to stderr only)
 
 import std/[json, locks, options, sets, strutils, tables, times]
-import mummy, mummy/routers
+import mummy, mummy/routers, zippy
 import ./[jsonrpc, security, server, types]
+
+const
+  DefaultMaxBodyBytes = 16 * 1024 * 1024
+  DefaultGzipMinBytes = 1024
+  DefaultMaxSessions = 128
 
 type
   SessionInfo* = object
@@ -25,14 +30,22 @@ type
     security*: SecurityConfig
     allowInsecureNoAuth*: bool
     sessionTtlSeconds*: float
+    maxSessions*: int
+    strictSessions*: bool
+    maxBodyBytes*: int
+    enableGzip*: bool
+    gzipMinBytes*: int
+    onAuthFailure*: AuthFailureHook
 
   HttpTransport* = ref object
     config*: HttpConfig
     server*: McpServer
     mummyServer*: Server
+    rateLimiter*: AuthRateLimiter
     sessionsLock: Lock
     sessions: Table[string, SessionInfo]
     sseSeq: int64
+    closed: bool
 
 proc newHttpConfig*(
   host: string = "127.0.0.1",
@@ -40,7 +53,13 @@ proc newHttpConfig*(
   path: string = "/mcp",
   security: SecurityConfig = newDefaultSecurityConfig(),
   allowInsecureNoAuth: bool = false,
-  sessionTtlSeconds: float = 3600.0
+  sessionTtlSeconds: float = 3600.0,
+  maxSessions: int = DefaultMaxSessions,
+  strictSessions: bool = true,
+  maxBodyBytes: int = DefaultMaxBodyBytes,
+  enableGzip: bool = true,
+  gzipMinBytes: int = DefaultGzipMinBytes,
+  onAuthFailure: AuthFailureHook = nil
 ): HttpConfig =
   var normPath = path.strip()
   if normPath.len == 0 or not normPath.startsWith("/"):
@@ -53,7 +72,13 @@ proc newHttpConfig*(
     path: normPath,
     security: security,
     allowInsecureNoAuth: allowInsecureNoAuth,
-    sessionTtlSeconds: sessionTtlSeconds
+    sessionTtlSeconds: sessionTtlSeconds,
+    maxSessions: max(1, maxSessions),
+    strictSessions: strictSessions,
+    maxBodyBytes: max(1024, maxBodyBytes),
+    enableGzip: enableGzip,
+    gzipMinBytes: max(256, gzipMinBytes),
+    onAuthFailure: onAuthFailure
   )
 
 proc newHttpTransport*(server: McpServer, config: HttpConfig = newHttpConfig()): HttpTransport =
@@ -69,6 +94,7 @@ proc newHttpTransport*(server: McpServer, config: HttpConfig = newHttpConfig()):
   result = HttpTransport(
     config: config,
     server: server,
+    rateLimiter: newAuthRateLimiter(),
     sessions: initTable[string, SessionInfo]()
   )
   initLock(result.sessionsLock)
@@ -132,6 +158,8 @@ proc createSession(transport: HttpTransport, label: string, scopes: HashSet[stri
   {.gcsafe.}:
     withLock transport.sessionsLock:
       transport.pruneExpiredSessionsLocked(nowSec)
+      if transport.sessions.len >= transport.config.maxSessions:
+        return ""
       transport.sessions[sid] = SessionInfo(
         id: sid,
         label: label,
@@ -153,31 +181,92 @@ proc touchSession(transport: HttpTransport, sid: string): bool {.gcsafe.} =
         return true
   return false
 
-proc deleteSession(transport: HttpTransport, sid: string): bool {.gcsafe.} =
+proc deleteSession(transport: HttpTransport, sid: string, callerLabel: string,
+                   callerScopes: HashSet[string]): int {.gcsafe.} =
+  ## Returns HTTP status code: 204 deleted, 403 cross-token forbidden, 404 not found.
   if sid.len == 0:
-    return false
+    return 404
   {.gcsafe.}:
     withLock transport.sessionsLock:
-      if sid in transport.sessions:
-        transport.sessions.del(sid)
-        return true
-  return false
+      if sid notin transport.sessions:
+        return 404
+      let info = transport.sessions[sid]
+      if ("*" notin callerScopes) and info.label != callerLabel:
+        return 403
+      transport.sessions.del(sid)
+      return 204
 
 proc activeSessionCount*(transport: HttpTransport): int {.gcsafe.} =
   {.gcsafe.}:
     withLock transport.sessionsLock:
       result = transport.sessions.len
 
-proc makeJsonHeaders(sessionId: string = ""): HttpHeaders {.gcsafe.} =
+proc acceptsGzip(acceptEncoding: string): bool {.gcsafe.} =
+  if acceptEncoding.len == 0:
+    return false
+  for rawPart in acceptEncoding.split(','):
+    let part = rawPart.strip().toLowerAscii()
+    let pieces = part.split(';')
+    if pieces[0].strip() == "gzip":
+      var q = 1.0
+      for extra in pieces[1 .. ^1]:
+        let kv = extra.strip().split('=')
+        if kv.len == 2 and kv[0].strip() == "q":
+          try: q = parseFloat(kv[1].strip())
+          except ValueError: q = 1.0
+      return q > 0.0
+  false
+
+proc shouldCompressJson(transport: HttpTransport, acceptEncoding: string, body: string): bool {.inline, gcsafe.} =
+  if not transport.config.enableGzip or body.len < transport.config.gzipMinBytes:
+    return false
+  if not acceptsGzip(acceptEncoding):
+    return false
+  # Skip gzipping responses dominated by incompressible base64 image payloads.
+  if body.len > 8192 and "\"type\":\"image\"" in body:
+    return false
+  true
+
+proc applySecurityHeaders(headers: var HttpHeaders, originHeader: string) {.gcsafe.} =
+  headers["X-Content-Type-Options"] = "nosniff"
+  headers["Referrer-Policy"] = "no-referrer"
+  if originHeader.len > 0:
+    headers["Access-Control-Allow-Origin"] = originHeader
+    headers["Vary"] = "Origin"
+    headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id"
+
+proc makeJsonHeaders(sessionId: string = "", originHeader: string = ""): HttpHeaders {.gcsafe.} =
   result = emptyHttpHeaders()
   result["Content-Type"] = "application/json"
   result["Cache-Control"] = "no-cache"
+  applySecurityHeaders(result, originHeader)
   if sessionId.len > 0:
     result["Mcp-Session-Id"] = sessionId
 
-proc respondJsonError(request: Request, statusCode: int, message: string) {.gcsafe.} =
+proc respondJson(transport: HttpTransport, request: Request, statusCode: int,
+                 body: string, sessionId: string = "", originHeader: string = "",
+                 acceptEncoding: string = "") {.gcsafe.} =
+  var hdrs = makeJsonHeaders(sessionId, originHeader)
+  if statusCode == 200 and transport.shouldCompressJson(acceptEncoding, body):
+    try:
+      let gz = compress(body, level = DefaultCompression, dataFormat = dfGzip)
+      if gz.len + 32 < body.len:
+        hdrs["Content-Encoding"] = "gzip"
+        let prevVary = getHeaderCI(hdrs, "Vary")
+        hdrs["Vary"] = if prevVary.len > 0: prevVary & ", Accept-Encoding" else: "Accept-Encoding"
+        request.respond(statusCode, hdrs, gz)
+        return
+    except CatchableError:
+      discard
+  request.respond(statusCode, hdrs, body)
+
+proc respondJsonError(request: Request, statusCode: int, message: string,
+                      originHeader: string = "", retryAfterSec: int = 0) {.gcsafe.} =
+  var hdrs = makeJsonHeaders("", originHeader)
+  if retryAfterSec > 0:
+    hdrs["Retry-After"] = $retryAfterSec
   let body = $(%*{"error": message})
-  request.respond(statusCode, makeJsonHeaders(), body)
+  request.respond(statusCode, hdrs, body)
 
 proc handleMcpRequest*(transport: HttpTransport, request: Request) {.gcsafe.} =
   let remoteIp = request.remoteAddress
@@ -200,26 +289,43 @@ proc handleMcpRequest*(transport: HttpTransport, request: Request) {.gcsafe.} =
     h["Allow"] = "GET, POST, DELETE, OPTIONS"
     h["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
     h["Access-Control-Allow-Headers"] = "Content-Type, Accept, Authorization, Mcp-Session-Id, Last-Event-ID"
+    applySecurityHeaders(h, originHeader)
     request.respond(204, h, "")
+    return
+
+  let rlCheck = transport.rateLimiter.checkAllowed(remoteIp)
+  if not rlCheck.allowed:
+    respondJsonError(request, 429, "Too Many Requests: auth failure rate limit exceeded.", originHeader, rlCheck.retryAfterSec)
     return
 
   let authHeader = getHeaderCI(request.headers, "Authorization")
   let auth = authenticate(transport.config.security, authHeader)
   if not auth.ok:
-    respondJsonError(request, auth.statusCode, auth.error)
+    transport.rateLimiter.recordFailure(remoteIp)
+    if transport.config.onAuthFailure != nil:
+      transport.config.onAuthFailure(remoteIp, auth.error)
+    respondJsonError(request, auth.statusCode, auth.error, originHeader)
     return
+  transport.rateLimiter.clearIp(remoteIp)
 
   let incomingSid = getHeaderCI(request.headers, "Mcp-Session-Id")
+  let acceptEncoding = getHeaderCI(request.headers, "Accept-Encoding")
 
   case request.httpMethod
   of "DELETE":
     if incomingSid.len == 0:
-      respondJsonError(request, 400, "Missing Mcp-Session-Id header.")
+      respondJsonError(request, 400, "Missing Mcp-Session-Id header.", originHeader)
       return
-    if transport.deleteSession(incomingSid):
-      request.respond(204, emptyHttpHeaders(), "")
+    let delCode = transport.deleteSession(incomingSid, auth.label, auth.scopes)
+    case delCode
+    of 204:
+      var h = emptyHttpHeaders()
+      applySecurityHeaders(h, originHeader)
+      request.respond(204, h, "")
+    of 403:
+      respondJsonError(request, 403, "Forbidden: session belongs to a different client token.", originHeader)
     else:
-      respondJsonError(request, 404, "Session not found.")
+      respondJsonError(request, 404, "Session not found.", originHeader)
     return
 
   of "GET":
@@ -232,13 +338,17 @@ proc handleMcpRequest*(transport: HttpTransport, request: Request) {.gcsafe.} =
       "path": transport.config.path,
       "protocolVersion": McpProtocolVersion
     }
-    request.respond(200, makeJsonHeaders(incomingSid), $info)
+    transport.respondJson(request, 200, $info, incomingSid, originHeader, acceptEncoding)
     return
 
   of "POST":
+    if request.body.len > transport.config.maxBodyBytes:
+      respondJsonError(request, 413, "Payload Too Large: request body exceeds configured limit.", originHeader)
+      return
+
     if request.body.len == 0:
       let err = makeError(JsonRpcId(kind: jridNone), JsonRpcInvalidRequest, "Empty request body.")
-      request.respond(400, makeJsonHeaders(incomingSid), $err)
+      request.respond(400, makeJsonHeaders(incomingSid, originHeader), $err)
       return
 
     var msg: JsonRpcMessage
@@ -246,17 +356,25 @@ proc handleMcpRequest*(transport: HttpTransport, request: Request) {.gcsafe.} =
       msg = parseMessage(request.body)
     except JsonRpcParseDefect as e:
       let err = makeError(JsonRpcId(kind: jridNone), e.code, e.msg)
-      request.respond(400, makeJsonHeaders(incomingSid), $err)
+      request.respond(400, makeJsonHeaders(incomingSid, originHeader), $err)
       return
 
     var sessionId = incomingSid
     if msg.`method` == "initialize":
       if sessionId.len == 0:
         sessionId = transport.createSession(auth.label, auth.scopes)
-      else:
-        discard transport.touchSession(sessionId)
+        if sessionId.len == 0:
+          respondJsonError(request, 503, "Service Unavailable: max HTTP sessions reached.", originHeader)
+          return
+      elif not transport.touchSession(sessionId) and transport.config.strictSessions:
+        sessionId = transport.createSession(auth.label, auth.scopes)
+        if sessionId.len == 0:
+          respondJsonError(request, 503, "Service Unavailable: max HTTP sessions reached.", originHeader)
+          return
     elif sessionId.len > 0:
-      discard transport.touchSession(sessionId)
+      if not transport.touchSession(sessionId) and transport.config.strictSessions:
+        respondJsonError(request, 404, "Session not found or expired.", originHeader)
+        return
 
     let acceptHeader = getHeaderCI(request.headers, "Accept")
     let sseQ = parseAcceptQuality(acceptHeader, "text/event-stream")
@@ -268,6 +386,7 @@ proc handleMcpRequest*(transport: HttpTransport, request: Request) {.gcsafe.} =
 
     if useSse:
       var sseHeaders = emptyHttpHeaders()
+      applySecurityHeaders(sseHeaders, originHeader)
       if sessionId.len > 0:
         sseHeaders["Mcp-Session-Id"] = sessionId
       let sse = request.respondSSE(sseHeaders, setCorsHeaders = false)
@@ -302,6 +421,7 @@ proc handleMcpRequest*(transport: HttpTransport, request: Request) {.gcsafe.} =
           msg,
           grantedScopes = auth.scopes,
           sessionId = sessionId,
+          clientLabel = auth.label,
           onProgress = onProgress,
           onLog = onLog
         )
@@ -319,15 +439,16 @@ proc handleMcpRequest*(transport: HttpTransport, request: Request) {.gcsafe.} =
     let respOpt = transport.server.handleRequest(
       msg,
       grantedScopes = auth.scopes,
-      sessionId = sessionId
+      sessionId = sessionId,
+      clientLabel = auth.label
     )
     if respOpt.isNone:
-      request.respond(202, makeJsonHeaders(sessionId), "")
+      request.respond(202, makeJsonHeaders(sessionId, originHeader), "")
     else:
-      request.respond(200, makeJsonHeaders(sessionId), $respOpt.get())
+      transport.respondJson(request, 200, $respOpt.get(), sessionId, originHeader, acceptEncoding)
 
   else:
-    respondJsonError(request, 405, "Method not allowed.")
+    respondJsonError(request, 405, "Method not allowed.", originHeader)
 
 proc buildRouter*(transport: HttpTransport): Router =
   ## Build a mummyx Router wired to the configured MCP endpoint path.
@@ -352,5 +473,11 @@ proc start*(transport: HttpTransport) =
 
 proc close*(transport: HttpTransport) {.gcsafe.} =
   ## Stop the HTTP server if running.
+  if transport == nil or transport.closed:
+    return
+  transport.closed = true
   if transport.mummyServer != nil:
     transport.mummyServer.close()
+  if transport.rateLimiter != nil:
+    transport.rateLimiter.close()
+  deinitLock(transport.sessionsLock)

@@ -81,6 +81,8 @@ type
     inputSchema*: JsonNode
     annotations*: Option[McpToolAnnotations]
     requiredScopes*: HashSet[string]
+    category*: string
+    tags*: seq[string]
 
   McpServerInfo* = object
     name*: string
@@ -94,9 +96,12 @@ type
   LogCallback* = proc(level: string, message: string) {.gcsafe, closure.}
   CancelCheck* = proc(): bool {.gcsafe, closure.}
 
+  ToolFilterFn* = proc(def: McpToolDef, grantedScopes: HashSet[string]): bool {.gcsafe, closure.}
+
   McpRequestContext* = ref object
     requestId*: JsonRpcId
     sessionId*: string
+    clientLabel*: string
     progressToken*: Option[JsonNode]
     grantedScopes*: HashSet[string]
     onProgress*: ProgressCallback
